@@ -130,7 +130,7 @@ def _build_loaders(cfg: TrainingConfig, bundle: DatasetBundle) -> tuple[DataLoad
     return train_loader, val_loader, test_loader
 
 
-def run_training(cfg: TrainingConfig) -> dict[str, float]:
+def run_training(cfg: TrainingConfig, to_compile: bool = False, fused: bool | None = None) -> dict[str, float]:
     _set_seed(cfg.seed)
     device = _resolve_device(cfg.device)
 
@@ -150,11 +150,15 @@ def run_training(cfg: TrainingConfig) -> dict[str, float]:
         bos_id=bundle.bos_id,
         mask_id=bundle.mask_id,
     ).to(device)
+    if to_compile:
+        model.compile()
 
-    optimizer = torch.optim.Adam(
+    optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=cfg.learning_rate,
         weight_decay=cfg.weight_decay,
+        amsgrad=True,
+        fused=fused,
     )
 
     best_val = -1.0
