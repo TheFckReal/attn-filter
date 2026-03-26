@@ -37,7 +37,14 @@ class Sample(TypedDict):
     out_of_stock: list[int]
 
 
-def _parse_sequences(csv_path: Path, min_baskets_per_user: int) -> dict[str, list[list[str]]]:
+def _parse_sequences(
+    csv_path: Path,
+    min_baskets_per_user: int,
+) -> tuple[
+    dict[str, list[list[str]]],  # user_sequences
+    dict[str, list[str]],        # user_dates: per-basket transaction date per user
+    dict[str, list[str]],        # oos_by_date: out-of-stock product string IDs per date
+]:
     df = pl.read_csv(csv_path)
     required_cols = {"TRANSACTION_DT", "CUSTOMER_ID", "PRODUCT_ID"}
     missing = required_cols - set(df.columns)
@@ -51,21 +58,45 @@ def _parse_sequences(csv_path: Path, min_baskets_per_user: int) -> dict[str, lis
         pl.col("PRODUCT_ID").cast(pl.Utf8),
     ).drop_nulls(subset=["TRANSACTION_DT", "CUSTOMER_ID", "PRODUCT_ID"])
 
+    # Out-of-stock per date: cross-join all (date, product) pairs then
+    # anti-join against actual transactions to find what was NOT sold that day.
+    date_product_df = (
+        df.select("TRANSACTION_DT").unique()
+        .join(df.select("PRODUCT_ID").unique(), how="cross")
+    )
+    sold_pairs = df.select("TRANSACTION_DT", "PRODUCT_ID").unique()
+    oos_per_date = (
+        date_product_df
+        .join(sold_pairs, on=["TRANSACTION_DT", "PRODUCT_ID"], how="anti")
+        .group_by("TRANSACTION_DT")
+        .agg(pl.col("PRODUCT_ID").alias("oos"))
+    )
+    oos_by_date: dict[str, list[str]] = {}
+    for row in oos_per_date.iter_rows(named=True):
+        oos_by_date[str(row["TRANSACTION_DT"])] = [str(p) for p in row["oos"]]
+
+    # Per-user basket sequences; sort so baskets are in chronological order.
     baskets_per_day = (
         df.group_by(["CUSTOMER_ID", "TRANSACTION_DT"])
         .agg(pl.col("PRODUCT_ID").unique().sort())
         .sort(["CUSTOMER_ID", "TRANSACTION_DT"])
     )
 
-    sequences = baskets_per_day.group_by("CUSTOMER_ID").agg(pl.col("PRODUCT_ID"))
+    sequences = baskets_per_day.group_by("CUSTOMER_ID").agg(
+        pl.col("PRODUCT_ID"), pl.col("TRANSACTION_DT")
+    )
 
     user_sequences: dict[str, list[list[str]]] = {}
+    user_dates: dict[str, list[str]] = {}
     for row in sequences.iter_rows(named=True):
         baskets: list[list[str]] = [list(b) for b in row["PRODUCT_ID"]]
+        dates: list[str] = [str(d) for d in row["TRANSACTION_DT"]]
         if len(baskets) >= min_baskets_per_user:
-            user_sequences[str(row["CUSTOMER_ID"])] = baskets
+            uid = str(row["CUSTOMER_ID"])
+            user_sequences[uid] = baskets
+            user_dates[uid] = dates
 
-    return user_sequences
+    return user_sequences, user_dates, oos_by_date
 
 
 def _build_popularity_and_vocab(
@@ -94,45 +125,69 @@ def _sort_and_encode_basket(
     return [product_to_id[item] for item in known]
 
 
+def _encode_oos(
+    date: str,
+    oos_by_date: dict[str, list[str]],
+    product_to_id: dict[str, int],
+) -> list[int]:
+    """Return encoded OOS ids for *date*, keeping only known products."""
+    return [product_to_id[p] for p in oos_by_date.get(date, []) if p in product_to_id]
+
+
 def _build_examples(
     user_sequences: dict[str, list[list[str]]],
     product_to_id: dict[str, int],
     popularity: dict[str, int],
+    user_dates: dict[str, list[str]],
+    oos_by_date: dict[str, list[str]],
 ) -> tuple[list[SequenceExample], list[SequenceExample], list[SequenceExample]]:
     train_examples: list[SequenceExample] = []
     val_examples: list[SequenceExample] = []
     test_examples: list[SequenceExample] = []
 
-    for baskets in user_sequences.values():
-        encoded = [
-            _sort_and_encode_basket(basket, product_to_id, popularity) for basket in baskets
-        ]
-        encoded = [basket for basket in encoded if basket]
-        if len(encoded) < 3:
+    for uid, baskets in user_sequences.items():
+        dates = user_dates.get(uid, [""] * len(baskets))
+
+        # Encode baskets while keeping the corresponding transaction date.
+        pairs: list[tuple[str, list[int]]] = []
+        for date_str, basket in zip(dates, baskets):
+            enc = _sort_and_encode_basket(basket, product_to_id, popularity)
+            if enc:
+                pairs.append((str(date_str), enc))
+
+        if len(pairs) < 3:
             continue
 
-        n = len(encoded)
+        n = len(pairs)
+        enc_dates = [d for d, _ in pairs]
+        encoded = [e for _, e in pairs]
+
         # Keep split semantics aligned with notebook build_dataset():
-        # train targets: t in [1, n - val - test] == range(1, n-1) for val=test=1.
-        for t in range(1, n - 1):
+        # train targets: t in [1, n - val - test] == range(1, n-2) for val=test=1.
+        for t in range(1, n - 2):
             history = [list(b) for b in encoded[:t]]
             target = list(encoded[t])
+            train_oos = _encode_oos(enc_dates[t], oos_by_date, product_to_id)
             if history and target:
                 train_examples.append(
-                    SequenceExample(history=history, target=target, out_of_stock=[])
+                    SequenceExample(history=history, target=target, out_of_stock=train_oos)
                 )
 
         val_history = [list(b) for b in encoded[: n - 2]]
         val_target = list(encoded[n - 2])
+        val_oos = _encode_oos(enc_dates[n - 2], oos_by_date, product_to_id)
+
         test_history = [list(b) for b in encoded[:-1]]
         test_target = list(encoded[n - 1])
+        test_oos = _encode_oos(enc_dates[n - 1], oos_by_date, product_to_id)
+
         if val_history and val_target:
             val_examples.append(
-                SequenceExample(history=val_history, target=val_target, out_of_stock=[])
+                SequenceExample(history=val_history, target=val_target, out_of_stock=val_oos)
             )
         if test_history and test_target:
             test_examples.append(
-                SequenceExample(history=test_history, target=test_target, out_of_stock=[])
+                SequenceExample(history=test_history, target=test_target, out_of_stock=test_oos)
             )
 
     return train_examples, val_examples, test_examples
@@ -335,9 +390,13 @@ class GenRecCollator:
 
 
 def build_datasets(cfg: TrainingConfig) -> DatasetBundle:
-    user_sequences = _parse_sequences(cfg.data_path, min_baskets_per_user=cfg.min_baskets_per_user)
+    user_sequences, user_dates, oos_by_date = _parse_sequences(
+        cfg.data_path, min_baskets_per_user=cfg.min_baskets_per_user
+    )
     popularity, product_to_id = _build_popularity_and_vocab(user_sequences)
-    train_ex, val_ex, test_ex = _build_examples(user_sequences, product_to_id, popularity)
+    train_ex, val_ex, test_ex = _build_examples(
+        user_sequences, product_to_id, popularity, user_dates, oos_by_date
+    )
 
     num_items = len(product_to_id)
     bos_id = num_items + 1

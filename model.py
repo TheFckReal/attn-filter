@@ -186,12 +186,14 @@ class GenRec(nn.Module):
                 d_model, n_heads, d_ff, dropout, batch_first=True
             ),
             num_layers=n_enc_layers,
+            enable_nested_tensor=False,
         )
         self.basket_encoder = nn.TransformerEncoder(
             encoder_layer=nn.TransformerEncoderLayer(
                 d_model, n_heads, d_ff, dropout, batch_first=True
             ),
             num_layers=n_enc_layers,
+            enable_nested_tensor=False,
         )
 
         # --- decoder ---
@@ -209,10 +211,6 @@ class GenRec(nn.Module):
                 nn.init.xavier_uniform_(module.weight)
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)
-            elif isinstance(module, nn.Embedding):
-                nn.init.normal_(module.weight, std=0.02)
-                if module.padding_idx is not None:
-                    module.weight.data[module.padding_idx].zero_()
 
     # ------------------------------------------------------------------
     # Encoding

@@ -12,9 +12,9 @@ class TrainingConfig:
 
     # Data and sequence controls.
     min_baskets_per_user: int = 3
-    max_history_items: int = 256
-    max_target_items: int = 20
-    max_baskets: int = 64
+    max_history_items: int = 1024
+    max_target_items: int = 100
+    max_baskets: int = 256
     batch_size: int = 64
     num_workers: int = 0
 
@@ -37,3 +37,7 @@ class TrainingConfig:
     learning_rate: float = 1e-3
     weight_decay: float = 1e-4
     max_grad_norm: float = 1.0
+
+    # Runtime options.
+    to_compile: bool = True
+    fused: bool = True

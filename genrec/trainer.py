@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+from typing import cast
 
 import numpy as np
 import torch
@@ -9,7 +10,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from model import GenRec
+from filter_model import GenRec
 
 from .config import TrainingConfig
 from .data import DatasetBundle, GenRecCollator, build_datasets
@@ -70,12 +71,16 @@ def _evaluate(
     with torch.no_grad():
         for batch in tqdm(loader, desc="eval", leave=False):
             batch = _to_device(batch, device)
+            forbidden = batch.get("out_of_stock")
+            if forbidden is not None and forbidden.numel() == 0:
+                forbidden = None
             pred = model.generate(
                 item_ids=batch["item_ids"],
                 basket_ids=batch["basket_ids"],
                 item_mask=batch["item_mask"],
                 K=gen_k,
                 beam_size=beam_size,
+                forbidden_ids=forbidden,
             )
             preds.append(pred.cpu())
             tgts.append(batch["tgt_ids"].cpu())
@@ -130,11 +135,16 @@ def _build_loaders(cfg: TrainingConfig, bundle: DatasetBundle) -> tuple[DataLoad
     return train_loader, val_loader, test_loader
 
 
-def run_training(cfg: TrainingConfig, to_compile: bool = False, fused: bool | None = None) -> dict[str, float]:
+def run_training(cfg: TrainingConfig) -> dict[str, float]:
     _set_seed(cfg.seed)
     device = _resolve_device(cfg.device)
 
+    print(f"Loading data from {cfg.data_path} …")
     bundle = build_datasets(cfg)
+    print(
+        f"Dataset ready: {bundle.num_items} items | "
+        f"train={len(bundle.train_dataset)} val={len(bundle.val_dataset)} test={len(bundle.test_dataset)}"
+    )
     train_loader, val_loader, test_loader = _build_loaders(cfg, bundle)
 
     model = GenRec(
@@ -150,17 +160,20 @@ def run_training(cfg: TrainingConfig, to_compile: bool = False, fused: bool | No
         bos_id=bundle.bos_id,
         mask_id=bundle.mask_id,
     ).to(device)
-    if to_compile:
-        model.compile()
+    print(f"Model params: {sum(p.numel() for p in model.parameters()):,}")
+    print(f"Device: {device} | epochs: {cfg.epochs} | batch_size: {cfg.batch_size}")
+    if cfg.to_compile:
+        print("Compiling model with torch.compile …")
+        model = cast(GenRec, torch.compile(model))
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=cfg.learning_rate,
         weight_decay=cfg.weight_decay,
         amsgrad=True,
-        fused=fused,
+        fused=cfg.fused,
     )
-
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs, eta_min=0.0)
     best_val = -1.0
     best_path = cfg.output_dir / "best.pt"
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
@@ -189,12 +202,13 @@ def run_training(cfg: TrainingConfig, to_compile: bool = False, fused: bool | No
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
             optimizer.step()
-
             running_loss += loss.item()
             pbar.set_postfix(
                 loss=f"{loss.item():.4f}",
                 dec=f"{dec_loss.item():.4f}",
+                lr=f"{scheduler.get_last_lr()[0]:.6f}",
             )
+        scheduler.step()
 
         train_loss = running_loss / max(len(train_loader), 1)
         val_metrics = _evaluate(model, val_loader, device=device, gen_k=cfg.gen_k, beam_size=cfg.beam_size)

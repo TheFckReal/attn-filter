@@ -17,13 +17,15 @@ dependencies = [
     "tqdm>=4.67.3",
     "ipywidgets>=8.1.8",
     "torchmetrics>=1.9.0",
+    "scikit-learn>=1.8.0",
+    "nvidia-cudnn-cu12>=9.1.0.70",
 ]
 
 [tool.uv.sources]
-torch = { index = "pytorch-cu130" }
-torchvision = { index = "pytorch-cu130" }
+torch = { index = "pytorch-cu124" }
+torchvision = { index = "pytorch-cu124" }
 
 [[tool.uv.index]]
-name = "pytorch-cu130"
-url = "https://download.pytorch.org/whl/cu130"
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
 explicit = true
