@@ -22,14 +22,6 @@ def item_masking(
         labels.append(out_labels)
     return masked_history, labels
 
-def next_basket_masking(
-    history: Sequence[list[int]],
-) -> tuple[list[list[int]], list[list[int]]]:
-    # This augmentation keeps history unchanged and applies no item-level masking.
-    labels = [[0 for _ in basket] for basket in history]
-    return [list(basket) for basket in history], labels
-
-
 def basket_cropping(
     history: Sequence[list[int]],
     min_keep: int = 1,
@@ -37,7 +29,8 @@ def basket_cropping(
     if len(history) <= min_keep:
         return [list(basket) for basket in history]
     start_idx = random.randint(0, len(history) - min_keep)
-    return [list(basket) for basket in history[start_idx:]]
+    end_idx = random.randint(start_idx + min_keep, len(history))
+    return [list(basket) for basket in history[start_idx:end_idx]]
 
 
 def basket_reversing(

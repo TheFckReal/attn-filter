@@ -17,7 +17,13 @@ def _build_retrieval_inputs(
         if not target_items:
             continue
 
-        ranked_items = pred_row[:k].tolist()
+        # Deduplicate while preserving rank order.
+        seen: set[int] = set()
+        ranked_items: list[int] = []
+        for item in pred_row[:k].tolist():
+            if item not in seen:
+                seen.add(item)
+                ranked_items.append(item)
         # Monotonic scores preserve model rank for torchmetrics retrieval API.
         for rank, item in enumerate(ranked_items):
             preds_flat.append(float(k - rank))

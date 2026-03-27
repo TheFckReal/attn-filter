@@ -136,13 +136,13 @@ class GenRecDecoderBlock(nn.Module):
         """
         # 1. Causal self-attention
         sa_out, _ = self.self_attn(
-            tgt, tgt, tgt, attn_mask=tgt_mask, key_padding_mask=tgt_key_padding_mask
+            tgt, tgt, tgt, attn_mask=tgt_mask, key_padding_mask=tgt_key_padding_mask, need_weights=False
         )
         tgt = self.norm1(tgt + self.drop(sa_out))
 
         # 2. Dual cross-attention
-        ca_I, _ = self.cross_attn_I(tgt, H_I, H_I, key_padding_mask=mem_I_key_padding_mask)
-        ca_B, _ = self.cross_attn_B(tgt, H_B, H_B, key_padding_mask=mem_B_key_padding_mask)
+        ca_I, _ = self.cross_attn_I(tgt, H_I, H_I, key_padding_mask=mem_I_key_padding_mask, need_weights=False)
+        ca_B, _ = self.cross_attn_B(tgt, H_B, H_B, key_padding_mask=mem_B_key_padding_mask, need_weights=False)
         tgt = self.norm2(tgt + self.drop(ca_I + ca_B))
 
         # 3. FFN
@@ -264,20 +264,19 @@ class GenRec(nn.Module):
         self.item_embedding = GenRecEmbedding(
             num_items, num_baskets, d_model, dropout, max_len, extra_special_tokens=2
         )
-        # decoder uses only item + position (no basket); include <bos> and <mask>.
-        self.dec_item_emb = nn.Embedding(num_items + 3, d_model, padding_idx=0)
+        # Decoder reuses item_embedding.item_emb (shared M_I) + own positional embeddings.
         self.dec_pos_emb = nn.Embedding(max_len, d_model)
 
         # --- encoders ---
         self.item_encoder = nn.TransformerEncoder(
             encoder_layer=nn.TransformerEncoderLayer(
-                d_model, n_heads, d_ff, dropout, batch_first=True
+                d_model, n_heads, d_ff, dropout, batch_first=True, activation=nn.GELU()
             ),
             num_layers=n_enc_layers,
         )
         self.basket_encoder = nn.TransformerEncoder(
             encoder_layer=nn.TransformerEncoderLayer(
-                d_model, n_heads, d_ff, dropout, batch_first=True
+                d_model, n_heads, d_ff, dropout, batch_first=True, activation=nn.GELU()
             ),
             num_layers=n_enc_layers,
         )
@@ -286,9 +285,11 @@ class GenRec(nn.Module):
         self.decoder = GenRecDecoder(n_dec_layers, d_model, n_heads, d_ff, dropout)
 
         # --- output projection ---
-        self.out_proj = nn.Linear(
-            d_model, num_items + 1
-        )  # +1 for pad; pad logit masked at inference
+        # self.out_proj = nn.Linear(
+        #     d_model, num_items + 1
+        # )  # +1 for pad; pad logit masked at inference
+        self.proj = nn.Sequential(nn.Linear(d_model, d_model), nn.GELU())
+        self.bias = nn.Parameter(torch.zeros(self.num_items), requires_grad=True)
         self._init_weights()
 
     def _init_weights(self):
@@ -464,13 +465,13 @@ class GenRec(nn.Module):
 
         Returns
         -------
-        torch.Tensor, shape [B, K, num_items + 1]
-            Raw (unnormalized) logits over the item vocabulary for each
-            decoder position.
+        torch.Tensor, shape [B, K, num_items]
+            Raw (unnormalized) logits over real items (index k → item id k+1)
+            for each decoder position.
         """
         _, K = tgt_ids.shape
         pos = torch.arange(K, device=tgt_ids.device).unsqueeze(0)
-        x = self.dec_item_emb(tgt_ids) + self.dec_pos_emb(pos)
+        x = self.item_embedding.item_emb(tgt_ids) + self.dec_pos_emb(pos)
 
         causal_mask = nn.Transformer.generate_square_subsequent_mask(K, device=tgt_ids.device)
 
@@ -483,7 +484,8 @@ class GenRec(nn.Module):
             mem_I_key_padding_mask=item_pad_mask,
             mem_B_key_padding_mask=basket_pad_mask,
         )
-        return self.out_proj(out)  # [B, K, V]
+        out = self.proj(out) @ self.item_embedding.item_emb.weight[1:self.num_items+1].T + self.bias
+        return out  # [B, K, V]
 
     # ------------------------------------------------------------------
     # Forward (training)
@@ -519,7 +521,7 @@ class GenRec(nn.Module):
         -------
         torch.Tensor, scalar
             Mean cross-entropy loss computed over all non-padding target
-            positions (``ignore_index=0``).
+            positions (``ignore_index=-1`` after shifting tgt_ids by -1).
         """
         H_I, H_B, item_pad_mask, basket_pad_mask = self.encode(item_ids, basket_ids, item_mask)
         dec_input = self.build_decoder_inputs(tgt_ids, decoder_prefix_len=decoder_prefix_len)
@@ -532,11 +534,12 @@ class GenRec(nn.Module):
             tgt_pad_mask=dec_input.eq(0),
         )
 
-        # Mask padding in target
+        # tgt_ids: 0=pad, 1..num_items=items → shift to -1..num_items-1; ignore -1
+        shifted = tgt_ids - 1
         loss = F.cross_entropy(
             logits.reshape(-1, logits.size(-1)),
-            tgt_ids.reshape(-1),
-            ignore_index=0,
+            shifted.reshape(-1),
+            ignore_index=-1,
         )
         return loss
 
@@ -604,13 +607,18 @@ class GenRec(nn.Module):
             logits = self.decode(
                 dec_seq, H_I, H_B, item_pad_mask, basket_pad_mask
             )  # [B*beam, step+1, V]
-            next_logits = logits[:, -1, :]  # [B*beam, V]
-            next_logits[:, 0] = float("-inf")  # forbid padding token
+            next_logits = logits[:, -1, :]  # [B*beam, num_items]; index k → item id k+1
 
             if forbidden_ids is not None:
-                # Scatter -inf to out-of-stock positions
-                oos = forbidden_ids.clamp(max=next_logits.size(1) - 1)
+                # forbidden_ids are original item ids (1-based); shift to logit indices (0-based)
+                oos = (forbidden_ids - 1).clamp(min=0, max=next_logits.size(1) - 1)
                 next_logits.scatter_(1, oos, float("-inf"))
+
+            # Forbid tokens already generated in this beam (no duplicates).
+            # dec_seq stores original item ids (1-based); shift to logit indices (0-based).
+            if step > 0:
+                already = (dec_seq[:, 1:] - 1).clamp(min=0, max=next_logits.size(1) - 1)
+                next_logits.scatter_(1, already, float("-inf"))
 
             log_probs = F.log_softmax(next_logits, dim=-1)  # [B*beam, V]
             V = log_probs.size(-1)
@@ -629,7 +637,7 @@ class GenRec(nn.Module):
             new_seq = torch.cat(
                 [
                     prev_seq[torch.arange(B, device=item_ids.device).unsqueeze(1), beam_idx],
-                    token_idx.unsqueeze(-1),
+                    (token_idx + 1).unsqueeze(-1),  # shift back to original item id (1-based)
                 ],
                 dim=-1,
             )  # [B, beam, step+2]

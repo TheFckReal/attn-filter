@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
+from torch.utils.tensorboard.writer import SummaryWriter
 from tqdm.auto import tqdm
 
 from filter_model import GenRec
@@ -42,20 +43,53 @@ def _decoder_loss(
     item_pad_mask: torch.Tensor,
     basket_pad_mask: torch.Tensor,
     tgt_ids: torch.Tensor,
-    decoder_prefix_len: torch.Tensor,
+    decoder_input_ids: torch.Tensor,
 ) -> torch.Tensor:
+    """
+    Compute autoregressive cross-entropy loss for the decoder.
+
+    The decoder receives ``decoder_input_ids`` (pre-built per augmentation)
+    and cross-attends to encoder hidden states ``H_I`` / ``H_B``.  The loss
+    is the negative log-likelihood of predicting each target item at the
+    corresponding position.
+
+    Parameters
+    ----------
+    model : GenRec
+        The model (used for ``model.decode``).
+    H_I : torch.Tensor, shape [B, N, D]
+        Item-level encoder hidden states.
+    H_B : torch.Tensor, shape [B, T, D]
+        Basket-level encoder hidden states.
+    item_pad_mask : torch.Tensor, shape [B, N]
+        Padding mask for the item encoder; True = ignore.
+    basket_pad_mask : torch.Tensor, shape [B, T]
+        Padding mask for the basket encoder; True = ignore.
+    tgt_ids : torch.Tensor, shape [B, K]
+        Gold next-basket item ids (1-based); 0 = padding.
+    decoder_input_ids : torch.Tensor, shape [B, K]
+        Pre-built decoder input (``<bos>`` at position 0, then items or
+        ``<mask>`` tokens depending on the augmentation); 0 = padding.
+
+    Returns
+    -------
+    torch.Tensor, scalar
+        Mean cross-entropy loss over all non-padding target positions.
+        Item ids are shifted by −1 so that padding (0) maps to the
+        ``ignore_index`` (−1) of ``F.cross_entropy``.
+    """
     if not torch.any(tgt_ids > 0):
         return torch.zeros((), device=tgt_ids.device)
-    dec_input = model.build_decoder_inputs(tgt_ids, decoder_prefix_len=decoder_prefix_len)
     logits = model.decode(
-        dec_input,
+        decoder_input_ids,
         H_I,
         H_B,
         item_pad_mask,
         basket_pad_mask,
-        tgt_pad_mask=dec_input.eq(0),
+        tgt_pad_mask=decoder_input_ids.eq(0),
     )
-    return F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt_ids.reshape(-1), ignore_index=0)
+    shifted = tgt_ids - 1
+    return F.cross_entropy(logits.reshape(-1, logits.size(-1)), shifted.reshape(-1), ignore_index=-1)
 
 
 def _evaluate(
@@ -170,13 +204,22 @@ def run_training(cfg: TrainingConfig) -> dict[str, float]:
         model.parameters(),
         lr=cfg.learning_rate,
         weight_decay=cfg.weight_decay,
-        amsgrad=True,
         fused=cfg.fused,
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs, eta_min=0.0)
+    warmup = torch.optim.lr_scheduler.LinearLR(
+        optimizer, start_factor=0.1, end_factor=1.0, total_iters=cfg.warmup_epochs,
+    )
+    cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=cfg.epochs - cfg.warmup_epochs, eta_min=cfg.learning_rate * 0.01,
+    )
+    scheduler = torch.optim.lr_scheduler.SequentialLR(
+        optimizer, schedulers=[warmup, cosine], milestones=[cfg.warmup_epochs],
+    )
     best_val = -1.0
     best_path = cfg.output_dir / "best.pt"
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    writer = SummaryWriter(log_dir=str(cfg.output_dir / "tb_logs"))
+    global_step = 0
 
     for epoch in range(1, cfg.epochs + 1):
         model.train()
@@ -194,20 +237,29 @@ def run_training(cfg: TrainingConfig) -> dict[str, float]:
                 item_pad_mask=item_pad_mask,
                 basket_pad_mask=basket_pad_mask,
                 tgt_ids=batch["tgt_ids"],
-                decoder_prefix_len=batch["decoder_prefix_len"],
+                decoder_input_ids=batch["decoder_input_ids"],
             )
             loss = cfg.decoder_loss_weight * dec_loss
 
             optimizer.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+            if cfg.max_grad_norm is not None:
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+            else:
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
             optimizer.step()
             running_loss += loss.item()
+            global_step += 1
             pbar.set_postfix(
                 loss=f"{loss.item():.4f}",
                 dec=f"{dec_loss.item():.4f}",
                 lr=f"{scheduler.get_last_lr()[0]:.6f}",
             )
+
+            if global_step % 50 == 0:
+                writer.add_scalar("train/loss_step", loss.item(), global_step)
+                writer.add_scalar("train/grad_norm", grad_norm.item(), global_step)
+                writer.add_scalar("train/lr", scheduler.get_last_lr()[0], global_step)
         scheduler.step()
 
         train_loss = running_loss / max(len(train_loader), 1)
@@ -218,6 +270,11 @@ def run_training(cfg: TrainingConfig) -> dict[str, float]:
             f"val_hit_rate@10={val_metrics['hit_rate@10']:.4f} "
             f"val_recall@10={val_metrics['recall@10']:.4f} val_ndcg@10={val_metrics['ndcg@10']:.4f}"
         )
+
+        writer.add_scalar("train/loss_epoch", train_loss, epoch)
+        for name, val in val_metrics.items():
+            writer.add_scalar(f"val/{name}", val, epoch)
+
         if score > best_val:
             best_val = score
             torch.save(model.state_dict(), best_path)
@@ -225,6 +282,10 @@ def run_training(cfg: TrainingConfig) -> dict[str, float]:
     model.load_state_dict(torch.load(best_path, map_location=device))
     test_metrics = _evaluate(model, test_loader, device=device, gen_k=cfg.gen_k, beam_size=cfg.beam_size)
     print("test:", json.dumps(test_metrics, ensure_ascii=False))
+
+    for name, val in test_metrics.items():
+        writer.add_scalar(f"test/{name}", val, cfg.epochs)
+    writer.close()
 
     metrics_path = cfg.output_dir / "metrics.json"
     with metrics_path.open("w", encoding="utf-8") as f:

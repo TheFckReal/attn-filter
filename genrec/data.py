@@ -8,7 +8,7 @@ import polars as pl
 import torch
 from torch.utils.data import Dataset
 
-from .augmentations import basket_cropping, basket_reversing, item_masking, next_basket_masking
+from .augmentations import basket_cropping, basket_reversing, item_masking
 from .config import TrainingConfig
 
 
@@ -33,7 +33,7 @@ class Sample(TypedDict):
     item_ids: list[int]
     basket_ids: list[int]
     tgt_ids: list[int]
-    decoder_prefix_len: int
+    decoder_input_ids: list[int]
     out_of_stock: list[int]
 
 
@@ -197,6 +197,7 @@ class GenRecDataset(Dataset):
     def __init__(
         self,
         examples: list[SequenceExample],
+        bos_id: int,
         mask_id: int,
         max_history_items: int,
         max_target_items: int,
@@ -205,6 +206,7 @@ class GenRecDataset(Dataset):
         mask_ratio: float,
     ):
         self.examples = examples
+        self.bos_id = bos_id
         self.mask_id = mask_id
         self.max_history_items = max_history_items
         self.max_target_items = max_target_items
@@ -212,6 +214,7 @@ class GenRecDataset(Dataset):
         self.split = split
         self.mask_ratio = mask_ratio
         self._augmentations: list[Callable[[SequenceExample], Sample]] = [
+            self._sample_base,
             self._sample_item_masking,
             self._sample_next_basket_masking,
             self._sample_basket_cropping,
@@ -221,20 +224,27 @@ class GenRecDataset(Dataset):
     def __len__(self) -> int:
         return len(self.examples)
 
-    def _aug_item_masking(
-        self, history: list[list[int]]
-    ) -> tuple[list[list[int]], list[list[int]]]:
-        return item_masking(history, mask_token_id=self.mask_id, mask_ratio=self.mask_ratio)
-
-    def _aug_next_basket_masking(self, history: list[list[int]]) -> list[list[int]]:
-        aug_history, _ = next_basket_masking(history)
-        return aug_history
-
     def _aug_basket_cropping(self, history: list[list[int]]) -> list[list[int]]:
         return basket_cropping(history, min_keep=1)
 
     def _aug_basket_reversing(self, history: list[list[int]]) -> list[list[int]]:
         return basket_reversing(history)
+
+    def _teacher_forced_decoder_input(self, target: list[int]) -> list[int]:
+        if not target:
+            return []
+        dec = [0] * len(target)
+        dec[0] = self.bos_id
+        for i in range(len(target) - 1):
+            dec[i + 1] = target[i]
+        return dec
+
+    def _fully_masked_decoder_input(self, target: list[int]) -> list[int]:
+        if not target:
+            return []
+        dec = [self.mask_id] * len(target)
+        dec[0] = self.bos_id
+        return dec
 
     def _truncate_history(
         self,
@@ -270,16 +280,26 @@ class GenRecDataset(Dataset):
         history: list[list[int]],
         target: list[int],
         out_of_stock: list[int],
-        decoder_prefix_len: int,
+        decoder_input_ids: list[int],
     ) -> Sample:
         item_ids, basket_ids = self._truncate_history(history)
         return {
             "item_ids": item_ids,
             "basket_ids": basket_ids,
             "tgt_ids": target,
-            "decoder_prefix_len": decoder_prefix_len,
+            "decoder_input_ids": decoder_input_ids,
             "out_of_stock": out_of_stock,
         }
+
+    def _sample_base(self, ex: SequenceExample) -> Sample:
+        history = [list(basket) for basket in ex.history]
+        target = list(ex.target[: self.max_target_items])
+        return self._make_sample(
+            history=history,
+            target=target,
+            out_of_stock=list(ex.out_of_stock),
+            decoder_input_ids=self._teacher_forced_decoder_input(target),
+        )
 
     def _sample_item_masking(self, ex: SequenceExample) -> Sample:
         history = [list(basket) for basket in ex.history]
@@ -289,18 +309,17 @@ class GenRecDataset(Dataset):
             history=masked_history,
             target=target,
             out_of_stock=list(ex.out_of_stock),
-            decoder_prefix_len=max(len(target) - 1, 0),
+            decoder_input_ids=self._teacher_forced_decoder_input(target),
         )
 
     def _sample_next_basket_masking(self, ex: SequenceExample) -> Sample:
         history = [list(basket) for basket in ex.history]
-        aug_history = self._aug_next_basket_masking(history)
         target = list(ex.target[: self.max_target_items])
         return self._make_sample(
-            history=aug_history,
+            history=history,
             target=target,
             out_of_stock=list(ex.out_of_stock),
-            decoder_prefix_len=0,
+            decoder_input_ids=self._fully_masked_decoder_input(target),
         )
 
     def _sample_basket_cropping(self, ex: SequenceExample) -> Sample:
@@ -311,7 +330,7 @@ class GenRecDataset(Dataset):
             history=cropped,
             target=target,
             out_of_stock=list(ex.out_of_stock),
-            decoder_prefix_len=max(len(target) - 1, 0),
+            decoder_input_ids=self._teacher_forced_decoder_input(target),
         )
 
     def _sample_basket_reversing(self, ex: SequenceExample) -> Sample:
@@ -323,7 +342,7 @@ class GenRecDataset(Dataset):
             history=reversed_history,
             target=reversed_target,
             out_of_stock=[],
-            decoder_prefix_len=max(len(reversed_target) - 1, 0),
+            decoder_input_ids=self._teacher_forced_decoder_input(reversed_target),
         )
 
     def __getitem__(
@@ -334,7 +353,7 @@ class GenRecDataset(Dataset):
         if self.split == "train":
             return [aug_fn(ex) for aug_fn in self._augmentations]
 
-        return self._sample_next_basket_masking(ex)
+        return self._sample_base(ex)
 
 
 class GenRecCollator:
@@ -345,7 +364,7 @@ class GenRecCollator:
         self,
         batch: list[list[Sample] | Sample],
     ) -> dict[str, torch.Tensor]:
-        # Train items are lists of 4 dicts (one per augmentation); val/test are plain dicts.
+        # Train items are lists of 5 dicts (one per augmentation); val/test are plain dicts.
         # Flatten everything into one list of samples.
         flat: list[Sample] = []
         for item in batch:
@@ -362,7 +381,7 @@ class GenRecCollator:
         item_ids = torch.zeros((B, max_n), dtype=torch.long)
         basket_ids = torch.zeros((B, max_n), dtype=torch.long)
         tgt_ids = torch.zeros((B, max_k), dtype=torch.long)
-        decoder_prefix_len = torch.zeros((B,), dtype=torch.long)
+        decoder_input_ids = torch.zeros((B, max_k), dtype=torch.long)
         out_of_stock = torch.zeros((B, max_oos), dtype=torch.long)
 
         for i, row in enumerate(flat):
@@ -373,7 +392,9 @@ class GenRecCollator:
                 basket_ids[i, :n] = torch.tensor(row["basket_ids"], dtype=torch.long)
             if k:
                 tgt_ids[i, :k] = torch.tensor(row["tgt_ids"][:k], dtype=torch.long)
-            decoder_prefix_len[i] = min(int(row["decoder_prefix_len"]), max(k - 1, 0))
+            d = min(len(row["decoder_input_ids"]), max_k)
+            if d:
+                decoder_input_ids[i, :d] = torch.tensor(row["decoder_input_ids"][:d], dtype=torch.long)
             o = len(row["out_of_stock"])
             if o:
                 out_of_stock[i, :o] = torch.tensor(row["out_of_stock"], dtype=torch.long)
@@ -384,7 +405,7 @@ class GenRecCollator:
             "basket_ids": basket_ids,
             "item_mask": item_mask,
             "tgt_ids": tgt_ids,
-            "decoder_prefix_len": decoder_prefix_len,
+            "decoder_input_ids": decoder_input_ids,
             "out_of_stock": out_of_stock,
         }
 
@@ -404,6 +425,7 @@ def build_datasets(cfg: TrainingConfig) -> DatasetBundle:
 
     train_dataset = GenRecDataset(
         examples=train_ex,
+        bos_id=bos_id,
         mask_id=mask_id,
         max_history_items=cfg.max_history_items,
         max_target_items=cfg.max_target_items,
@@ -413,6 +435,7 @@ def build_datasets(cfg: TrainingConfig) -> DatasetBundle:
     )
     val_dataset = GenRecDataset(
         examples=val_ex,
+        bos_id=bos_id,
         mask_id=mask_id,
         max_history_items=cfg.max_history_items,
         max_target_items=cfg.max_target_items,
@@ -422,6 +445,7 @@ def build_datasets(cfg: TrainingConfig) -> DatasetBundle:
     )
     test_dataset = GenRecDataset(
         examples=test_ex,
+        bos_id=bos_id,
         mask_id=mask_id,
         max_history_items=cfg.max_history_items,
         max_target_items=cfg.max_target_items,
