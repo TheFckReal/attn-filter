@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import random
-from typing import cast
+from contextlib import nullcontext
+from datetime import datetime
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -98,6 +100,7 @@ def _evaluate(
     device: torch.device,
     gen_k: int,
     beam_size: int,
+    amp_ctx: Any = None,
 ) -> dict[str, float]:
     model.eval()
     preds: list[torch.Tensor] = []
@@ -108,14 +111,16 @@ def _evaluate(
             forbidden = batch.get("out_of_stock")
             if forbidden is not None and forbidden.numel() == 0:
                 forbidden = None
-            pred = model.generate(
-                item_ids=batch["item_ids"],
-                basket_ids=batch["basket_ids"],
-                item_mask=batch["item_mask"],
-                K=gen_k,
-                beam_size=beam_size,
-                forbidden_ids=forbidden,
-            )
+            ctx = amp_ctx if amp_ctx is not None else nullcontext()
+            with ctx:
+                pred = model.generate(
+                    item_ids=batch["item_ids"],
+                    basket_ids=batch["basket_ids"],
+                    item_mask=batch["item_mask"],
+                    K=gen_k,
+                    beam_size=beam_size,
+                    forbidden_ids=forbidden,
+                )
             preds.append(pred.cpu())
             tgts.append(batch["tgt_ids"].cpu())
 
@@ -145,27 +150,16 @@ def _evaluate(
 
 def _build_loaders(cfg: TrainingConfig, bundle: DatasetBundle) -> tuple[DataLoader, DataLoader, DataLoader]:
     collator = GenRecCollator(max_target_items=cfg.max_target_items)
-    train_loader = DataLoader(
-        bundle.train_dataset,
+    dl_kwargs: dict = dict(
         batch_size=cfg.batch_size,
-        shuffle=True,
         num_workers=cfg.num_workers,
         collate_fn=collator,
+        pin_memory=cfg.pin_memory and cfg.num_workers > 0,
+        persistent_workers=cfg.persistent_workers and cfg.num_workers > 0,
     )
-    val_loader = DataLoader(
-        bundle.val_dataset,
-        batch_size=cfg.batch_size,
-        shuffle=False,
-        num_workers=cfg.num_workers,
-        collate_fn=collator,
-    )
-    test_loader = DataLoader(
-        bundle.test_dataset,
-        batch_size=cfg.batch_size,
-        shuffle=False,
-        num_workers=cfg.num_workers,
-        collate_fn=collator,
-    )
+    train_loader = DataLoader(bundle.train_dataset, shuffle=True, **dl_kwargs)
+    val_loader = DataLoader(bundle.val_dataset, shuffle=False, **dl_kwargs)
+    test_loader = DataLoader(bundle.test_dataset, shuffle=False, **dl_kwargs)
     return train_loader, val_loader, test_loader
 
 
@@ -206,19 +200,19 @@ def run_training(cfg: TrainingConfig) -> dict[str, float]:
         weight_decay=cfg.weight_decay,
         fused=cfg.fused,
     )
-    warmup = torch.optim.lr_scheduler.LinearLR(
-        optimizer, start_factor=0.1, end_factor=1.0, total_iters=cfg.warmup_epochs,
-    )
-    cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=cfg.epochs - cfg.warmup_epochs, eta_min=cfg.learning_rate * 0.01,
-    )
-    scheduler = torch.optim.lr_scheduler.SequentialLR(
-        optimizer, schedulers=[warmup, cosine], milestones=[cfg.warmup_epochs],
-    )
+
+    scheduler = None
+
+    use_amp = cfg.use_amp and device.type == "cuda"
+    amp_dtype = torch.float16
+    amp_ctx = torch.amp.autocast(device.type, dtype=amp_dtype) if use_amp else None  # type: ignore[attr-defined]
+    scaler = torch.amp.GradScaler(device.type) if use_amp else None  # type: ignore[attr-defined]
+
     best_val = -1.0
     best_path = cfg.output_dir / "best.pt"
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
-    writer = SummaryWriter(log_dir=str(cfg.output_dir / "tb_logs"))
+    run_name = datetime.now().strftime("%Y%m%d_%H%M%S")
+    writer = SummaryWriter(log_dir=str(cfg.output_dir / "tb_logs" / run_name))
     global_step = 0
 
     for epoch in range(1, cfg.epochs + 1):
@@ -227,43 +221,65 @@ def run_training(cfg: TrainingConfig) -> dict[str, float]:
         pbar = tqdm(train_loader, desc=f"train {epoch}/{cfg.epochs}", leave=False)
         for batch in pbar:
             batch = _to_device(batch, device)
-            H_I, H_B, item_pad_mask, basket_pad_mask = model.encode(
-                batch["item_ids"], batch["basket_ids"], batch["item_mask"]
-            )
-            dec_loss = _decoder_loss(
-                model,
-                H_I,
-                H_B,
-                item_pad_mask=item_pad_mask,
-                basket_pad_mask=basket_pad_mask,
-                tgt_ids=batch["tgt_ids"],
-                decoder_input_ids=batch["decoder_input_ids"],
-            )
-            loss = cfg.decoder_loss_weight * dec_loss
+            fwd_ctx = amp_ctx if amp_ctx is not None else nullcontext()
+            with fwd_ctx:
+                H_I, H_B, item_pad_mask, basket_pad_mask = model.encode(
+                    batch["item_ids"], batch["basket_ids"], batch["item_mask"]
+                )
+                dec_loss = _decoder_loss(
+                    model,
+                    H_I,
+                    H_B,
+                    item_pad_mask=item_pad_mask,
+                    basket_pad_mask=basket_pad_mask,
+                    tgt_ids=batch["tgt_ids"],
+                    decoder_input_ids=batch["decoder_input_ids"],
+                )
+                loss = cfg.decoder_loss_weight * dec_loss
 
             optimizer.zero_grad()
-            loss.backward()
-            if cfg.max_grad_norm is not None:
-                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                if cfg.max_grad_norm is not None:
+                    scaler.unscale_(optimizer)
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                else:
+                    grad_norm = None
+                scaler.step(optimizer)
+                scaler.update()
             else:
-                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
-            optimizer.step()
+                loss.backward()
+                if cfg.max_grad_norm is not None:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                else:
+                    grad_norm = None
+                optimizer.step()
+
+            if scheduler is not None:
+                scheduler.step()
             running_loss += loss.item()
             global_step += 1
+            cur_lr = (
+                scheduler.get_last_lr()[0] if scheduler is not None
+                else optimizer.param_groups[0]["lr"]
+            )
             pbar.set_postfix(
                 loss=f"{loss.item():.4f}",
                 dec=f"{dec_loss.item():.4f}",
-                lr=f"{scheduler.get_last_lr()[0]:.6f}",
+                lr=f"{cur_lr:.6f}",
             )
 
             if global_step % 50 == 0:
                 writer.add_scalar("train/loss_step", loss.item(), global_step)
-                writer.add_scalar("train/grad_norm", grad_norm.item(), global_step)
-                writer.add_scalar("train/lr", scheduler.get_last_lr()[0], global_step)
-        scheduler.step()
+                if grad_norm is not None:
+                    writer.add_scalar("train/grad_norm", grad_norm.item(), global_step)
+                writer.add_scalar("train/lr", cur_lr, global_step)
 
         train_loss = running_loss / max(len(train_loader), 1)
-        val_metrics = _evaluate(model, val_loader, device=device, gen_k=cfg.gen_k, beam_size=cfg.beam_size)
+        val_metrics = _evaluate(
+            model, val_loader, device=device, gen_k=cfg.gen_k,
+            beam_size=cfg.beam_size, amp_ctx=amp_ctx,
+        )
         score = val_metrics["recall@10"] + val_metrics["ndcg@10"]
         print(
             f"epoch={epoch} train_loss={train_loss:.4f} "
@@ -280,7 +296,10 @@ def run_training(cfg: TrainingConfig) -> dict[str, float]:
             torch.save(model.state_dict(), best_path)
 
     model.load_state_dict(torch.load(best_path, map_location=device))
-    test_metrics = _evaluate(model, test_loader, device=device, gen_k=cfg.gen_k, beam_size=cfg.beam_size)
+    test_metrics = _evaluate(
+        model, test_loader, device=device, gen_k=cfg.gen_k,
+        beam_size=cfg.beam_size, amp_ctx=amp_ctx,
+    )
     print("test:", json.dumps(test_metrics, ensure_ascii=False))
 
     for name, val in test_metrics.items():

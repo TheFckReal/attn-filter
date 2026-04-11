@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,8 +17,10 @@ class TrainingConfig:
     max_history_items: int = 1024
     max_target_items: int = 100
     max_baskets: int = 256
-    batch_size: int = 64
-    num_workers: int = 0
+    batch_size: int = 256
+    num_workers: int = 4
+    pin_memory: bool = True
+    persistent_workers: bool = True
 
     # Paper-inspired knobs.
     mask_ratio: float = 0.2
@@ -25,20 +29,22 @@ class TrainingConfig:
     decoder_loss_weight: float = 1.0
 
     # Model hyperparameters.
-    d_model: int = 64
+    d_model: int = 128
     n_heads: int = 4
-    n_enc_layers: int = 2
-    n_dec_layers: int = 2
+    n_enc_layers: int = 3
+    n_dec_layers: int = 3
     d_ff: int = 512
-    dropout: float = 0.1
+    dropout: float = 0.2
 
     # Optimizer and schedule.
     epochs: int = 25
-    warmup_epochs: int = 3
+    max_lr: float = 1e-3
+    pct_start: float = 0.3
     learning_rate: float = 1e-3
-    weight_decay: float = 1e-2
-    max_grad_norm: float = 1.0
+    weight_decay: float = 0
+    max_grad_norm: float | None = None
 
     # Runtime options.
     to_compile: bool = True
     fused: bool = True
+    use_amp: bool = True

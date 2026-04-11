@@ -215,10 +215,6 @@ class GenRecDataset(Dataset):
         self.mask_ratio = mask_ratio
         self._augmentations: list[Callable[[SequenceExample], Sample]] = [
             self._sample_base,
-            self._sample_item_masking,
-            self._sample_next_basket_masking,
-            self._sample_basket_cropping,
-            self._sample_basket_reversing,
         ]
 
     def __len__(self) -> int:
@@ -364,7 +360,7 @@ class GenRecCollator:
         self,
         batch: list[list[Sample] | Sample],
     ) -> dict[str, torch.Tensor]:
-        # Train items are lists of 5 dicts (one per augmentation); val/test are plain dicts.
+        # Train items are lists of 1 dict (base only); val/test are plain dicts.
         # Flatten everything into one list of samples.
         flat: list[Sample] = []
         for item in batch:

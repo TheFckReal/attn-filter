@@ -274,6 +274,7 @@ class GenRec(nn.Module):
             ),
             num_layers=n_enc_layers,
         )
+        self.basket_pos_emb = nn.Embedding(num_baskets + 1, d_model)
         self.basket_encoder = nn.TransformerEncoder(
             encoder_layer=nn.TransformerEncoderLayer(
                 d_model, n_heads, d_ff, dropout, batch_first=True, activation=nn.GELU()
@@ -358,25 +359,30 @@ class GenRec(nn.Module):
         # --- Basket aggregation: max-pool raw item embeddings v_i per basket ---
         # (paper: "transform item embeddings within the same basket by max pooling")
         T = int(basket_ids.max().item())
-        basket_repr = torch.full((B, T, self.d_model), -torch.inf, device=item_ids.device)
-        basket_counts = torch.zeros(B, T, device=item_ids.device)
-
         valid = ~item_mask  # [B, N]  True = real item
-        for t in range(1, T + 1):
-            mask_t = (basket_ids == t) & valid  # [B, N]
-            counts = mask_t.float().sum(dim=1)  # [B]
-            filled = v_I.masked_fill(~mask_t.unsqueeze(-1), float("-inf"))  # [B, N, D]
-            max_pool = filled.max(dim=1).values  # [B, D]
 
-            has_basket = (counts > 0).unsqueeze(-1)
-            basket_repr[:, t - 1, :] = torch.where(
-                has_basket, max_pool, torch.zeros_like(max_pool)
-            )
-            basket_counts[:, t - 1] = counts
+        # Vectorised scatter-based max-pool (replaces per-basket Python loop).
+        # Map basket indices to 0-based; padding positions (basket_ids==0) are
+        # clamped to 0 but masked out via -inf in v_I_masked so they cannot win.
+        idx_flat = (basket_ids - 1).clamp(min=0)                   # [B, N]
+        idx_exp = idx_flat.unsqueeze(-1).expand_as(v_I)            # [B, N, D]
+
+        v_I_masked = v_I.masked_fill(~valid.unsqueeze(-1), float("-inf"))
+
+        basket_repr = torch.full(
+            (B, T, self.d_model), float("-inf"), device=item_ids.device, dtype=v_I.dtype,
+        )
+        basket_repr.scatter_reduce_(1, idx_exp, v_I_masked, reduce="amax", include_self=True)
+        basket_repr = basket_repr.masked_fill(basket_repr == float("-inf"), 0.0)
+
+        basket_counts = torch.zeros(B, T, device=item_ids.device)
+        basket_counts.scatter_add_(1, idx_flat, valid.float())
 
         basket_mask = basket_counts == 0  # [B, T]  True = pad basket
 
         # --- Basket-level encoder ---
+        basket_pos = torch.arange(T, device=item_ids.device).unsqueeze(0)  # [1, T]
+        basket_repr = basket_repr + self.basket_pos_emb(basket_pos)
         H_B = self.basket_encoder(basket_repr, src_key_padding_mask=basket_mask)  # [B, T, D]
 
         return H_I, H_B, item_mask, basket_mask
@@ -587,15 +593,17 @@ class GenRec(nn.Module):
 
         H_I, H_B, item_pad_mask, basket_pad_mask = self.encode(item_ids, basket_ids, item_mask)
 
-        # Expand for beam search: [B*beam, ...]
+        # Expand encoded baskets and items for beam search: [B*beam, ...]
         H_I = H_I.repeat_interleave(beam_size, dim=0)
         H_B = H_B.repeat_interleave(beam_size, dim=0)
+        # Expand padding masks for beam search
         item_pad_mask = item_pad_mask.repeat_interleave(beam_size, dim=0)
         basket_pad_mask = basket_pad_mask.repeat_interleave(beam_size, dim=0)
         if forbidden_ids is not None:
+            # Expand forbidden ids for beam search
             forbidden_ids = forbidden_ids.repeat_interleave(beam_size, dim=0)
 
-        # Beam state: [B*beam, step]
+        # Beam state: [B*beam, step] (initial sequence and scores)
         dec_seq = torch.full(
             (B * beam_size, 1), self.bos_id, dtype=torch.long, device=item_ids.device
         )
@@ -610,9 +618,13 @@ class GenRec(nn.Module):
             next_logits = logits[:, -1, :]  # [B*beam, num_items]; index k → item id k+1
 
             if forbidden_ids is not None:
-                # forbidden_ids are original item ids (1-based); shift to logit indices (0-based)
+                # forbidden_ids are original item ids (1-based); 0 = padding (ignore).
+                oos_mask = forbidden_ids > 0
                 oos = (forbidden_ids - 1).clamp(min=0, max=next_logits.size(1) - 1)
-                next_logits.scatter_(1, oos, float("-inf"))
+                oos = oos.masked_fill(~oos_mask, 0)
+                suppress = torch.zeros_like(next_logits)
+                suppress.scatter_(1, oos, oos_mask.float())
+                next_logits.masked_fill_(suppress.bool(), float("-inf"))
 
             # Forbid tokens already generated in this beam (no duplicates).
             # dec_seq stores original item ids (1-based); shift to logit indices (0-based).
