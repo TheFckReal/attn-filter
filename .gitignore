@@ -8,3 +8,11 @@ wheels/
 
 # Virtual environments
 .venv
+
+*.pt
+*.pth
+events.out.tfevents*
+artifacts/
+
+*.pdf
+*.docx

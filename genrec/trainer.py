@@ -4,6 +4,7 @@ import json
 import random
 from contextlib import nullcontext
 from datetime import datetime
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
@@ -36,6 +37,46 @@ def _resolve_device(device_name: str) -> torch.device:
 
 def _to_device(batch: dict[str, torch.Tensor], device: torch.device) -> dict[str, torch.Tensor]:
     return {k: v.to(device) for k, v in batch.items()}
+
+
+def _load_pretrained_weights(
+    model: GenRec,
+    path: Path,
+    device: torch.device,
+    strict: bool,
+) -> None:
+    """Load a pretrained ``state_dict`` (e.g. from identity pretraining).
+
+    Strips a leading ``_orig_mod.`` prefix produced by ``torch.compile`` so
+    weights saved from a compiled model can be loaded into an uncompiled one
+    (and vice versa).  When ``strict`` is False (default), prints a short
+    report of missing / unexpected keys instead of raising.
+    """
+    print(f"Loading pretrained weights from {path} (strict={strict}) …")
+    state = torch.load(path, map_location=device)
+    if isinstance(state, dict) and "state_dict" in state and isinstance(state["state_dict"], dict):
+        state = state["state_dict"]
+
+    cleaned: dict[str, torch.Tensor] = {}
+    prefix = "_orig_mod."
+    for k, v in state.items():
+        cleaned[k[len(prefix):] if k.startswith(prefix) else k] = v
+
+    result = model.load_state_dict(cleaned, strict=strict)
+    missing = list(getattr(result, "missing_keys", []))
+    unexpected = list(getattr(result, "unexpected_keys", []))
+    print(
+        f"Pretrained load: matched={len(cleaned) - len(unexpected)} "
+        f"missing={len(missing)} unexpected={len(unexpected)}"
+    )
+    if missing:
+        preview = ", ".join(missing[:8])
+        suffix = " …" if len(missing) > 8 else ""
+        print(f"  missing keys (first 8): {preview}{suffix}")
+    if unexpected:
+        preview = ", ".join(unexpected[:8])
+        suffix = " …" if len(unexpected) > 8 else ""
+        print(f"  unexpected keys (first 8): {preview}{suffix}")
 
 
 def _decoder_loss(
@@ -190,6 +231,12 @@ def run_training(cfg: TrainingConfig) -> dict[str, float]:
     ).to(device)
     print(f"Model params: {sum(p.numel() for p in model.parameters()):,}")
     print(f"Device: {device} | epochs: {cfg.epochs} | batch_size: {cfg.batch_size}")
+
+    if cfg.pretrained_path is not None:
+        _load_pretrained_weights(
+            model, cfg.pretrained_path, device, strict=cfg.pretrained_strict
+        )
+
     if cfg.to_compile:
         print("Compiling model with torch.compile …")
         model = cast(GenRec, torch.compile(model))

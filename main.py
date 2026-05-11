@@ -3,7 +3,7 @@ from pathlib import Path
 
 from genrec.config import TrainingConfig
 from genrec.trainer import run_training
-from genrec.config import TrainingConfig
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train GenRec-style next-basket model.")
@@ -15,22 +15,48 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--no-compile", action="store_true")
     parser.add_argument("--no-fused", action="store_true")
+    parser.add_argument(
+        "--pretrained-path",
+        type=Path,
+        help="Path to a state_dict (e.g. from identity pretraining) to warm-start from.",
+    )
+    parser.add_argument(
+        "--pretrained-strict",
+        action="store_true",
+        help="Require an exact key match when loading pretrained weights.",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
-    cfg = TrainingConfig()
     args = parse_args()
-    cfg = TrainingConfig(
-        data_path=args.data_path if args.data_path is not None else cfg.data_path,
-        output_dir=args.output_dir if args.output_dir is not None else cfg.output_dir,
-        epochs=args.epochs if args.epochs is not None else cfg.epochs,
-        batch_size=args.batch_size if args.batch_size is not None else cfg.batch_size,
-        learning_rate=args.lr if args.lr is not None else cfg.learning_rate,
-        device=args.device if args.device is not None else cfg.device,
-        to_compile=not args.no_compile if args.no_compile is not None else cfg.to_compile,
-        fused=not args.no_fused if args.no_fused is not None else cfg.fused,
-    )
+    cfg = TrainingConfig()
+
+    updates: dict = {}
+    if args.data_path is not None:
+        updates["data_path"] = args.data_path
+    if args.output_dir is not None:
+        updates["output_dir"] = args.output_dir
+    if args.epochs is not None:
+        updates["epochs"] = args.epochs
+    if args.batch_size is not None:
+        updates["batch_size"] = args.batch_size
+    if args.lr is not None:
+        updates["learning_rate"] = args.lr
+    if args.device is not None:
+        updates["device"] = args.device
+    if args.no_compile:
+        updates["to_compile"] = False
+    if args.no_fused:
+        updates["fused"] = False
+    if args.pretrained_path is not None:
+        updates["pretrained_path"] = args.pretrained_path
+    if args.pretrained_strict:
+        updates["pretrained_strict"] = True
+
+    from dataclasses import replace
+    cfg = replace(cfg, **updates)
+
     print("Start with config:")
     print(cfg)
     print("Running training...")

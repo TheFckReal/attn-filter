@@ -9,6 +9,9 @@ class TrainingConfig:
     data_path: Path = Path("data/ta_feng_all_months_merged.csv")
     output_dir: Path = Path("artifacts/genrec")
 
+    pretrained_path: Path | None = None
+    pretrained_strict: bool = False
+
     device: str = "cuda"
     seed: int = 42
 
